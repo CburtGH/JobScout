@@ -46,7 +46,8 @@ Stack:
     - One approval covers one promotion.
     - Commit messages: short human-readable subject, then a body with one brief synopsis line per change
       (detail lives in the diff, not the subject). Release version is a git tag (`v0.x.y`; patch-bump per
-      promotion, pushed to `origin` like `v0.1.0`/`v0.1.1` before it).
+      promotion, pushed to `origin` like `v0.1.0`/`v0.1.1` before it). `CHANGELOG.md` gets a section for
+      every release (Added/Changed/Fixed, written for the user) as part of the promotion commit.
  2. **Runs only while the window is open.** No background services, schedulers, polling loops or auto-start.
     Data is fetched once on startup (setting `refresh_on_startup`) and when the user clicks Refresh
     (`/api/refresh`). **Staging never refreshes on startup** (`env.IS_STAGING` skips it) — restarts during
