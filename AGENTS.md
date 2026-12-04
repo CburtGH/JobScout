@@ -259,6 +259,7 @@ All under `/api`. Writes require the `X-JobScout: 1` header.
 | `DELETE /api/jobs/{jid}` | Remove: delete the job, unlink its emails, add it to `removed_jobs` so it's never fetched again |
 | `POST /api/jobs/{jid}/score` | Claude match score (optional body `{context}` = candidate revision notes, used by the light/medium "notes box" second pass) |
 | `POST /api/ai/score-unscored` | Score-now catch-up: every new visible unscored job, off-thread (local uncapped, API capped; 409 if a run holds the pipeline; rejected for Claude Code) |
+| `POST /api/ai/rescore` | Re-score pass ("Re-score all" button + optional "score over" box): visible un-archived jobs with `COALESCE(ai_score, keyword_score) >= min_score` (body `{min_score}`, omitted = all scored jobs; best score first; same cap/pipeline rules as score-unscored; rejected for Claude Code). `monitor._rescore` tracks live progress; `GET /api/jobs` returns `rescore: {running, done, total, stopping}` for the toolbar status bar (replaces the "score over" box while running), and `POST /api/ai/rescore/stop` cancels the pass after the job currently being scored |
 | `POST /api/jobs/{jid}/tailor` | Claude resume tailoring |
 | `POST /api/jobs/{jid}/cover-letter` | Claude cover letter |
 | `GET /api/jobs/{jid}/resume.{ext}` | Tailored (or master) resume download; `ext` = `pdf`, `txt` or `docx` |
@@ -268,7 +269,8 @@ All under `/api`. Writes require the `X-JobScout: 1` header.
 | `GET /api/local-model/status` | Built-in model wizard state: hardware scan, recommended tier, per-tier install/use state, install progress, managed server state |
 | `POST /api/local-model/install` | Download runtime + GGUF tier (`{"tier": "light|medium|heavy|max"}`) in a background thread; becomes the default engine when ready |
 | `POST /api/local-model/use` | Start the managed `llama-server` for an installed tier and point Settings' local-LLM engine at it |
-| `POST /api/local-model/stop` | Stop the managed `llama-server` we launched (frees RAM; a server owned by the other JobScout window is left alone) |
+| `POST /api/local-model/stop` | Stop the managed `llama-server`: our child AND every managed orphan/adopted one under our runtime dir (frees RAM) |
+| `POST /api/local-model/uninstall` | Delete a tier's GGUF to free disk (`{"tier": ...}`); stops the model first if it is the one being served |
 | `GET /api/claude-code/status` | Whether Claude Code is installed, and its path |
 | `POST /api/claude-code/sessions` | Start (or re-attach to) the Claude Code session for a task (`kind`: tailor, cover, reply, outreach, score, triage, import, cleanup); returns id + token |
 | `GET /api/claude-code/sessions/{sid}` | Session alive? Result file modified time (needs `token`) |
@@ -398,8 +400,11 @@ schemas, ignores extra keys, skips items outside the task (wrong job/thread id),
 
 - Four optional GGUF tiers served by a jobscout-managed llama.cpp server on `127.0.0.1:8899`
    (`MANAGED_URL`): light Qwen3-1.7B-Q8 (~1.7 GB), medium Qwen3-4B-Q4_K_M (~2.5 GB), heavy Qwen3-8B-Q4_K_M
-   (~4.7 GB), max Inkling-2-Mini-UD-Q2_K_XL (26B MoE / 3.4B active, ~8.5 GB, alias `inkling-2-mini`, `-c 8192`,
-   `--cpu-moe` so the experts stay in RAM and the GPU only carries dense layers).
+   (~4.7 GB), max Inkling-2-Mini-UD-Q2_K_XL (26B MoE / 3.4B active, ~8.5 GB, alias `inkling-2-mini`, `-c 32768`,
+   `--cpu-moe -np 1`: experts stay in RAM, GPU carries dense layers, and ONE
+   slot so the whole ~32k-token KV
+   budget lands on a single context - scoring prompts run ~14k tokens and used to 400 against the old 8k slots;
+   an 8 GB card can't hold more than ~32k tokens of KV total, whatever the slot split).
   Nothing downloads until the user clicks Install. Downloads live in `%LOCALAPPDATA%\JobScout\models\`
   (shared by production and staging), never in the checkout.
 - Hardware scan (`hardware()`, cached): RAM via kernel32, GPUs via `Win32_VideoController` + `nvidia-smi`
@@ -413,16 +418,25 @@ schemas, ignores extra keys, skips items outside the task (wrong job/thread id),
   Inkling needs llama.cpp >= b12600).
 - `start_install()` runs in a daemon thread and streams progress into the `_install` dict (UI polls
   `/api/local-model/status`). When done, `start_server(..., apply_engine=True)` launches `llama-server`
-  (`-ngl 99 -c 8192 --jinja`), waits for `/v1/models`, then writes `ai_engine=local_builtin`,
+  (`-ngl 99 -c <tier ctx> --jinja <tier flags>`), waits for `/v1/models`, then writes `ai_engine=local_builtin`,
   `builtin_model=<served id>` via `config.set_app_settings()` (the external `local_llm_url`/`local_llm_model`
   fields are left alone). `config.active_llm()` resolves URL+model per engine.
 - Selection persists in `kv['local_model']` (`{tier, model_id, installed_at}`). Lifespan autostarts the
   server when the engine is `local_builtin`; `on_settings_change()` stops it when the engine moves
   off it; lifespan shutdown always stops it. A server owned by the other JobScout window is adopted
-  read-only (`adopted`) and never killed.
+  (`adopted`), but `stop_server()` kills EVERY managed server by image path (`_kill_managed()`: Toolhelp32
+  snapshot, terminate any `llama-server.exe` under the shared RUNTIME dir) - adopted or orphaned, since
+  an adopted handle-less child used to survive Stop and hold the RAM hostage (prod and staging share the
+  port and the model dir anyway, so one managed server at a time is the real contract).
+  `start_server()` also pins its child into a Windows Job Object with `KILL_ON_CLOSE`, so even a force-killed
+  JobScout leaves no orphan behind.
+- `uninstall(tid)` (POST `/api/local-model/uninstall`): stops the server if it serves that tier, deletes the
+  tier's GGUF, clears the kv selection (and flips `ai_engine` off `local_builtin` to `claude_code` if it was
+  pointing there), logs the GB freed. The runtime folder is shared and never deleted.
 - UI: "Built-in local model" card in Settings (`lm-*` ids in index.html, `renderLocalModel()` +
-  `lmPollUntil()` in app.js): hardware line incl. GPU vendor/backend, three tier tiles with Recommended /
-  installed / running badges, per-tier Install/Use buttons with override confirmation, progress bar, Stop.
+   `lmPollUntil()` in app.js): hardware line incl. GPU vendor/backend, four tier tiles with Recommended /
+   installed / running badges, per-tier Install/Use buttons with override confirmation, an Uninstall button on
+   every installed tier (frees its GB, confirms, stops the model first if running), progress bar, Stop.
 
 ### API engine
 

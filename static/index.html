@@ -63,6 +63,9 @@
         <div class="toolbar">
           <button id="add-job">+ Add a job</button>
           <button id="score-batch" class="primary hidden" title="Scores every new job the AI hasn't scored yet (Claude Code: one capped session)">✨ Score new jobs with the AI Agent</button>
+          <button id="rescore-all" class="hidden" title="Re-scores visible jobs with the current AI engine; with a minimum, only those currently at or above that score">♻️ Re-score all</button>
+          <input id="rescore-min" class="range-num hidden" type="number" min="0" max="100" placeholder="score over" title="Only re-score jobs currently scoring at or above this number; empty = all scored jobs" aria-label="Only re-score jobs with this score or above">
+          <span id="rescore-run" class="hidden" title="Re-score pass in progress"><span id="rescore-bar"><i id="rescore-fill"></i></span><em id="rescore-text">Re-scoring…</em><button id="rescore-stop" class="hidden" title="Finish the job being scored, then stop">■ Stop</button></span>
           <span class="muted small">Search in your browser:</span>
           <a class="link-btn" data-site="indeed" href="https://www.indeed.com/" target="_blank" rel="noopener noreferrer">Indeed ↗</a>
           <a class="link-btn" data-site="ziprecruiter" href="https://www.ziprecruiter.com/" target="_blank" rel="noopener noreferrer">ZipRecruiter ↗</a>

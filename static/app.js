@@ -284,10 +284,11 @@ function renderLocalModel() {
       t.running ? '<span class="badge">running</span>' : t.selected ? '<span class="badge gray">installed</span>' : "",
     ].join(" ");
     const btn = t.running ? "" : `<button data-lm="${t.id}">${t.installed ? "Use this" : `Install · ${t.gb} GB`}</button>`;
+    const rm = t.installed ? `<button class="danger" data-lm-uninstall="${t.id}" title="Delete the model file from disk (stops the model first if it is running). Reinstall any time.">Uninstall · free ${t.gb} GB</button>` : "";
     const join = t.gate === "and" ? "and" : "or";
     const want = t.min_vram ? `best with ${t.min_ram} GB RAM ${join} ${t.min_vram} GB GPU memory` : `best with ${t.min_ram}+ GB RAM`;
     return `<div class="lm-tier${t.selected ? " sel" : ""}"><div><b>${t.label}</b> ${badges}` +
-      `<div class="small muted">${esc(t.blurb)} · ${want}</div></div>${btn}</div>`;
+      `<div class="small muted">${esc(t.blurb)} · ${want}</div></div>${btn}${rm}</div>`;
   }).join("");
   const inst = s.install;
   if (inst.active || inst.phase === "error") {
@@ -321,6 +322,17 @@ function lmPollUntil(done) {
 }
 
 $("#lm-tiers").addEventListener("click", async (e) => {
+  const uid = e.target.dataset.lmUninstall;
+  if (uid) {
+    const t = lmTier(uid);
+    if (!confirm(`Delete the ${t.label} model (${t.gb} GB) from disk? It stops the model first if it is running. You can reinstall it any time.`)) return;
+    try {
+      await api("/api/local-model/uninstall", { method: "POST", body: { tier: uid } });
+      toast(`${t.label} removed — ${t.gb} GB freed on disk.`);
+      await loadLocalModel();
+    } catch (err) { toast(err.message, true); }
+    return;
+  }
   const id = e.target.dataset.lm; if (!id) return;
   const s = S.localModel, t = lmTier(id);
   if (id !== s.recommended) {
@@ -440,7 +452,7 @@ async function loadJobs() {
   if (smin != null) params.set("score_min", smin);
   if (smax != null) params.set("score_max", smax);
   const data = await api("/api/jobs?" + params);
-  S.jobs = data.jobs; S.unscored = data.unscored || 0;
+  S.jobs = data.jobs; S.unscored = data.unscored || 0; S.scoring = !!data.scoring;
   $("#hidden-count").textContent = data.hidden_count ? `(${data.hidden_count})` : "";
   $("#archived-count").textContent = data.archived_count ? `(${data.archived_count})` : "";
   const cap = +(S.settings?.preferences?.ai_score_max_per_run || 15); // Claude Code batches its one session to `cap`
@@ -449,6 +461,20 @@ async function loadJobs() {
       : `✨ Score ${S.unscored} new job${S.unscored === 1 ? "" : "s"} with the AI Agent`)
     : `✨ Score ${S.unscored} unscored job${S.unscored === 1 ? "" : "s"} with the AI Agent`;
   $("#score-batch").classList.toggle("hidden", !S.unscored);
+  const rs = data.rescore || { running: !!data.scoring, done: 0, total: 0, stopping: false };
+  S.rescore = rs;
+  const canRescore = !ccMode() && S.jobs.some((j) => j.ai_score != null || j.keyword_score != null);
+  $("#rescore-all").classList.toggle("hidden", rs.running || !canRescore);
+  $("#rescore-min").classList.toggle("hidden", rs.running || !canRescore);
+  $("#rescore-run").classList.toggle("hidden", !rs.running);
+  $("#rescore-run").classList.toggle("stopping", !!rs.stopping);
+  $("#rescore-stop").classList.toggle("hidden", !rs.running || !data.rescore); // a pass predating the stop endpoint cannot be stopped
+  if (rs.running) {
+    $("#rescore-text").textContent = rs.total ? `Re-scoring ${rs.done}/${rs.total}${rs.stopping ? " · stopping…" : "…"}`
+      : (rs.stopping ? "Stopping…" : "Re-scoring…");
+    if (rs.total) $("#rescore-fill").style.width = `${Math.round(100 * rs.done / rs.total)}%`;
+    if (!S.rescorePoll) S.rescorePoll = setInterval(pollRescore, 5000);
+  }
   const c = data.counts;
   const order = ["new", "saved", "applying", "applied", "interview", "offer", "low_match", "rejected", "dismissed"];
   $("#counts").textContent = order.filter((k) => c[k]).map((k) => `${k.replace("_", " ")}: ${c[k]}`).join(" · ") || "No jobs yet. Click “Check for jobs now”.";
@@ -709,6 +735,31 @@ $("#score-batch").addEventListener("click", (e) => {
     }, 10000);
   });
 });
+
+$("#rescore-all").addEventListener("click", (e) => {
+  const raw = $("#rescore-min").value.trim();
+  const over = raw === "" ? null : Math.max(0, Math.min(100, +raw));
+  if (!confirm(over === null ? "Re-score every scored job with the current AI engine?"
+    : `Re-score only jobs currently scoring ${over} or higher, with the current AI engine?`)) return;
+  busy(e.target, "Starting…", async () => {
+    await api("/api/ai/rescore", { method: "POST", body: { min_score: over } });
+    toast(over === null ? "Re-scoring every scored job — the list updates as they finish"
+      : `Re-scoring jobs scoring ${over}+ — the list updates as they finish`);
+    clearInterval(S.rescorePoll);
+    S.rescorePoll = setInterval(pollRescore, 5000);
+  });
+});
+async function pollRescore() {
+  await loadJobs();
+  if (S.rescore && !S.rescore.running) {
+    clearInterval(S.rescorePoll); S.rescorePoll = null;
+    toast("Re-scoring finished");
+  }
+}
+$("#rescore-stop").addEventListener("click", (e) => busy(e.target, "Stopping…", async () => {
+  await api("/api/ai/rescore/stop", { method: "POST", body: {} });
+  toast("Will stop after the job being scored right now");
+}));
 
 // refresh: one job check + one Gmail sync. Nothing runs on a timer.
 $("#run-now").addEventListener("click", (e) => busy(e.target, "Refreshing…", async () => {

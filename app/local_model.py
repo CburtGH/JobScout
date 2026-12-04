@@ -9,6 +9,7 @@ Settings > App keeps the custom-URL option for your own server (e.g. the home wo
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wt
 import json
 import os
 import shutil
@@ -47,9 +48,16 @@ TIERS: dict[str, dict] = {
     "max": {
         "label": "MAX", "blurb": "Inkling 2 Mini: 26B MoE with only 3.4B active - top quality, built for 8 GB GPUs",
         "gguf": "unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q2_K_XL.gguf", "size": 8.5 * 2**30,
-        "min_ram": 12, "min_vram": 8, "alias": "inkling-2-mini", "min_build": 12600, "ctx": 8192,
+        "min_ram": 12, "min_vram": 8, "alias": "inkling-2-mini", "min_build": 12600, "ctx": 32768,
         "gate": "and",  # really needs BOTH: the experts sit in RAM (--cpu-moe) and the dense layers want the GPU
-        "flags": ["--cpu-moe"],  # keep the MoE experts in RAM: ~2-3 GB VRAM and a far gentler power draw
+        # An 8 GB card holds ~32k tokens of KV cache in total; four 8k slots used to eat exactly that, so a
+        # single 32k slot (-np 1, requests queue) costs the same VRAM while fitting whole scoring prompts
+        # (they run ~14k tokens). These flags are the measured-stable set for this 8 GB class of card:
+        # q8_0 KV + -fa on hard-crashed the driver (kernel-power 41) twice on real ~14k-token scoring runs,
+        # -ub 2048 OOMs (17 GB MoE buffer), GPU experts (--n-cpu-moe < 24) crashes at 96% VRAM, and ngram
+        # spec-decode is slower (3.6 vs 4.6 tok/s decode). If that's too slow, the Heavy tier (Qwen3-8B)
+        # fits fully in VRAM and decodes ~6x faster.
+        "flags": ["--cpu-moe", "-np", "1"],
     },
 }
 
@@ -57,6 +65,96 @@ _lock = threading.Lock()
 _install = {"active": False, "tier": None, "phase": None, "done": 0, "total": 0, "error": None}
 _server = {"proc": None, "tier": None, "model_id": None, "adopted": False}
 _hw_cache: dict | None = None
+
+
+# ---------- process lifetime --------------------------------------------------
+# Two guarantees: (1) Stop kills EVERY llama-server.exe launched from our RUNTIME dir, including ones a
+# previous app kill orphaned (an adopted server has no proc handle, which used to make Stop a no-op and
+# hold the RAM hostage); (2) a Job Object with KILL_ON_CLOSE makes the OS kill our child even when this
+# app is force-killed, so no orphans are ever created again.
+
+_JOB_KILL_ON_CLOSE = 0x2000
+_job: int | None = None  # job handle: keep referenced; the OS releases (and kills) the job when the app dies
+
+
+def _assign_kill_on_close(proc: subprocess.Popen) -> None:
+    global _job
+    k32 = ctypes.windll.kernel32
+
+    class _IO(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOperationCount", "WriteOperationCount",
+                    "OtherOperationCount", "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class _Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wt.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wt.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wt.DWORD), ("SchedulingClass", wt.DWORD)]
+
+    class _Ext(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", _Basic), ("IoInfo", _IO), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    try:
+        k32.CreateJobObjectW.restype = wt.HANDLE  # without this ctypes truncates the 64-bit handle to int
+        k32.SetInformationJobObject.restype = wt.BOOL
+        k32.AssignProcessToJobObject.restype = wt.BOOL
+        if _job is None:
+            h = k32.CreateJobObjectW(None, None)
+            if not h:
+                return
+            info = _Ext()
+            info.BasicLimitInformation.LimitFlags = _JOB_KILL_ON_CLOSE
+            if not k32.SetInformationJobObject(h, 9, ctypes.byref(info), ctypes.sizeof(info)):  # 9 = ExtendedLimitInformation
+                k32.CloseHandle(h)
+                return
+            _job = h
+        # Popen exposes the process handle as _handle only; a failed hardening must never break the launch,
+        # but never swallow it silently either - that is exactly how the KILL_ON_CLOSE assignment went missing.
+        if not k32.AssignProcessToJobObject(wt.HANDLE(_job), wt.HANDLE(int(proc._handle))):
+            db.log(f"Built-in model: could not pin llama-server to a kill-on-close job (err {k32.GetLastError()})", "warn")
+    except Exception as e:
+        db.log(f"Built-in model: kill-on-close job failed: {e}", "warn")
+
+
+def _kill_managed() -> int:
+    """Terminate every llama-server.exe whose image lives in our managed RUNTIME dir. Returns the count killed."""
+    k32 = ctypes.windll.kernel32
+
+    class _PE(ctypes.Structure):
+        _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                    ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+                    ("szExeFile", wt.WCHAR * 260)]
+
+    k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    k32.OpenProcess.restype = wt.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == wt.HANDLE(-1).value:
+        return 0
+    killed = 0
+    try:
+        pe, prefix = _PE(), str(RUNTIME).lower().rstrip("\\") + "\\"
+        pe.dwSize = ctypes.sizeof(pe)
+        ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            if pe.szExeFile.lower() == "llama-server.exe":
+                # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+                h = k32.OpenProcess(0x1000 | 0x0001, False, pe.th32ProcessID)
+                if h:
+                    buf, size = ctypes.create_unicode_buffer(1024), wt.DWORD(1024)
+                    if (k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
+                            and buf.value.lower().startswith(prefix)):
+                        k32.TerminateProcess(h, 0)
+                        killed += 1
+                    k32.CloseHandle(h)
+            ok = k32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        k32.CloseHandle(snap)
+    if killed:
+        time.sleep(1.0)  # let the kernel tear the processes down before anything rebinds the port
+    return killed
 
 
 def _kv() -> dict:
@@ -303,6 +401,7 @@ def start_server(tid: str, apply_engine: bool = False) -> str | None:
                              "-ngl", "99", "-c", str(spec.get("ctx", 8192)), "--jinja", *spec.get("flags", [])],
                             creationflags=NO_WINDOW)
     _server.update({"proc": proc, "tier": tid, "adopted": False})
+    _assign_kill_on_close(proc)  # the OS reaps this child if the app itself dies
     db.log(f"Built-in model: started llama-server ({TIERS[tid]['label']}) on port {PORT}")
     if apply_engine:
         def _wait():
@@ -319,6 +418,7 @@ def start_server(tid: str, apply_engine: bool = False) -> str | None:
 def _apply_engine(tid: str) -> None:
     from . import config
     sel = _kv()
+    sel["tier"] = tid  # without this the lifespan autostart (which reads kv['tier']) never fires
     sel["model_id"] = model_id() or Path(TIERS[tid]["gguf"]).name
     _kv_set(sel)
     config.set_app_settings({"ai_engine": "local_builtin", "builtin_model": sel["model_id"]})
@@ -326,11 +426,43 @@ def _apply_engine(tid: str) -> None:
 
 
 def stop_server() -> None:
+    """Free the RAM the model holds: terminate our child AND any managed orphans (adopted servers have
+    no handle here, and a previous app kill may have left one bound to the port)."""
     proc = _server["proc"]
-    if proc is not None and proc.poll() is None:
+    ours = proc is not None and proc.poll() is None
+    if ours:
         proc.terminate()
-        db.log("Built-in model: llama-server stopped")
+    killed = _kill_managed()
+    if ours or killed:
+        db.log(f"Built-in model: llama-server stopped" + (f" ({killed} orphaned server(s) cleaned up)" if killed and not ours else ""))
     _server.update({"proc": None, "tier": None, "model_id": None, "adopted": False})
+
+
+def uninstall(tid: str) -> str | None:
+    """Delete a tier's GGUF to free disk. Stops the managed server first if it is the one being served."""
+    if tid not in TIERS:
+        return "Unknown model tier."
+    if _install["active"] and _install["tier"] == tid:
+        return f"The {TIERS[tid]['label']} model is still downloading."
+    model = MODEL_DIR / Path(TIERS[tid]["gguf"]).name
+    if not model.exists():
+        return f"The {TIERS[tid]['label']} model isn't installed."
+    if running() and _server["tier"] == tid:
+        stop_server()
+    gb = round(model.stat().st_size / 2**30, 1)
+    try:
+        model.unlink()
+    except OSError as e:
+        return f"Couldn't delete the model file: {e}"
+    sel = _kv()
+    if sel.get("tier") == tid:
+        sel.pop("tier", None)
+        _kv_set(sel)
+        from . import config
+        if config.get_app_settings().get("ai_engine") == "local_builtin":
+            config.set_app_settings({"ai_engine": "claude_code"})  # the built-in model it pointed at is gone
+    db.log(f"Built-in model {TIERS[tid]['label']} uninstalled ({gb} GB freed)")
+    return None
 
 
 def autostart_if_selected() -> None:

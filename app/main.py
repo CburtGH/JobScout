@@ -334,7 +334,10 @@ def list_jobs(status: str = "active", q: str = "", sort: str = "best", limit: in
         hidden_count = c.execute(f"SELECT COUNT(*) FROM jobs WHERE archived_at IS NULL AND {hidden_sql_}").fetchone()[0]
         archived_count = c.execute("SELECT COUNT(*) FROM jobs WHERE archived_at IS NOT NULL").fetchone()[0]
     return {"jobs": [dict(r) | {"is_remote": bool(r["is_remote"]), "is_hidden": bool(r["is_hidden"])} for r in rows],
-            "counts": counts, "unscored": unscored, "hidden_count": hidden_count, "archived_count": archived_count}
+            "counts": counts, "unscored": unscored, "hidden_count": hidden_count, "archived_count": archived_count,
+            "rescore": {"running": monitor._rescore["running"], "done": monitor._rescore["done"],
+                        "total": monitor._rescore["total"],
+                        "stopping": monitor._rescore["cancel"].is_set() and monitor._rescore["running"]}}
 
 
 def _get_job(jid: int) -> dict:
@@ -587,6 +590,13 @@ def local_model_stop():
     return {"stopped": True}
 
 
+@app.post("/api/local-model/uninstall")
+def local_model_uninstall(body: dict):
+    if err := local_model.uninstall(body.get("tier", "")):
+        raise HTTPException(400, err)
+    return {"uninstalled": True}
+
+
 @app.post("/api/ai/score-unscored")
 def score_unscored():
     """Manual catch-up: score every new, visible job left unscored (local LLM: uncapped; API engine: capped)."""
@@ -598,6 +608,32 @@ def score_unscored():
     if err := monitor.start_score_backlog():
         raise HTTPException(409, err)
     return {"started": True}
+
+
+@app.post("/api/ai/rescore")
+def rescore_all(body: dict | None = None):
+    """Re-score visible jobs whose current score is at or above body.min_score (0-100; omitted = all scored jobs)."""
+    if config.use_claude_code():
+        raise HTTPException(400, "With Claude Code, scores come from the Claude Code panel button.")
+    if not config.can_auto_ai():
+        raise HTTPException(400, "Pick an AI engine first (Settings > App).")
+    _master_or_400()
+    raw = (body or {}).get("min_score")
+    try:
+        min_score = None if raw in (None, "") else max(0, min(100, int(float(raw))))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "min_score must be a number between 0 and 100.")
+    if err := monitor.start_rescore(min_score):
+        raise HTTPException(409, err)
+    return {"started": True, "min_score": min_score}
+
+
+@app.post("/api/ai/rescore/stop")
+def rescore_all_stop():
+    """Stop the running re-score pass after the job being scored right now."""
+    if err := monitor.stop_rescore():
+        raise HTTPException(409, err)
+    return {"stopping": True}
 
 
 # ---- Claude Code (embedded interactive terminal) ---------------------------

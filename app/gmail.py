@@ -322,8 +322,13 @@ def triage_pending(limit: int = 25) -> int:
     """Have the AI label threads that changed since their last triage. Runs automatically for the local LLM and
     for the Anthropic API when a key is saved; skipped when Claude Code is the engine (then the user sorts them
     with the Mail tab's "Sort with Claude" button). See config.can_auto_ai()."""
-    from . import ai
+    from . import ai, monitor
     if not config.can_auto_ai():
+        return 0
+    if monitor._rescore["running"] or monitor.state.get("running"):
+        # The single local-model slot is busy scoring; queueing triage calls behind it just makes both
+        # crawl. Threads keep triaged_at NULL, so the next sync picks them up.
+        db.log("Email triage deferred: the local model is busy scoring", "info")
         return 0
     with db.conn() as c:
         tids = [r["thread_id"] for r in c.execute(

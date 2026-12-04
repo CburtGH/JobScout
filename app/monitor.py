@@ -11,6 +11,8 @@ from . import ai, config, db, matcher, resume, sources
 
 _run_lock = threading.Lock()
 state = {"running": False, "last_run": None, "last_result": None}
+# Live progress of the "Re-score all" pass (status bar + Stop button in the Jobs toolbar).
+_rescore = {"running": False, "done": 0, "total": 0, "cancel": threading.Event()}
 
 
 def _insert(job: dict) -> int | None:
@@ -145,6 +147,76 @@ def start_score_backlog() -> str | None:
             state["running"] = False
             _run_lock.release()
     threading.Thread(target=_go, daemon=True, name="jobscout-score-unscored").start()
+    return None
+
+
+def rescore_matches(min_score: int | None) -> tuple[int, list[str]]:
+    """Re-score visible, un-archived jobs whose current score (AI score when present, keyword score otherwise)
+    is at or above min_score; None re-scores everything scored so far. Newest engine overwrites ai_score
+    (scored_by records who produced it). Non-local engines stay capped like score_backlog; stops at the
+    first AI error. Returns (rescored, errors)."""
+    prefs = config.get_preferences()
+    cap = None if config.use_local_llm() else int(prefs.get("ai_score_max_per_run") or 0)
+    rescored, errors = 0, []
+    if cap == 0:
+        return rescored, errors
+    hidden = hidden_sql()
+    shown = "COALESCE(ai_score, keyword_score)"
+    sql = f"SELECT * FROM jobs WHERE archived_at IS NULL AND NOT {hidden} AND {shown} IS NOT NULL"
+    args: list = []
+    if min_score is not None:
+        sql += f" AND {shown} >= ?"
+        args.append(min_score)
+    sql += f" ORDER BY {shown} DESC, found_at DESC"
+    if cap is not None:
+        sql += " LIMIT ?"
+        args.append(cap)
+    with db.conn() as c:
+        ids = [r["id"] for r in c.execute(sql, tuple(args)).fetchall()]
+    _rescore["total"] = len(ids)
+    for jid in ids:
+        if _rescore["cancel"].is_set():
+            db.log(f"Re-score stopped by user after {rescored} job(s)")
+            break
+        try:
+            ai_score_job(jid)
+            rescored += 1
+            _rescore["done"] = rescored
+        except ai.AIError as e:
+            errors.append(f"AI: {e}")
+            db.log(f"Re-scoring stopped: {e}", "warn")
+            break
+    return rescored, errors
+
+
+def start_rescore(min_score: int | None) -> str | None:
+    """Kick off a re-score pass off the request thread (the manual "Re-score all" button).
+    Returns an error string when a run already holds the pipeline; None once it's started."""
+    if not _run_lock.acquire(blocking=False):
+        return "A refresh or scoring pass is already in progress."
+    _rescore.update(running=True, done=0, total=0)
+    _rescore["cancel"].clear()
+    def _go():
+        state["running"] = True
+        try:
+            rescored, errors = rescore_matches(min_score)
+            db.log(f"Re-score ({'all' if min_score is None else f'{min_score}+'}): {rescored} job(s) scored"
+                   + (f", {len(errors)} error(s)" if errors else ""))
+        except Exception as e:
+            db.log(f"Re-score crashed: {e}\n{traceback.format_exc()}", "error")
+        finally:
+            state["running"] = False
+            _rescore["running"] = False
+            _run_lock.release()
+    threading.Thread(target=_go, daemon=True, name="jobscout-rescore").start()
+    return None
+
+
+def stop_rescore() -> str | None:
+    """Ask the running re-score pass to quit after the job it is scoring right now."""
+    if not _rescore["running"]:
+        return "No re-score pass is running."
+    _rescore["cancel"].set()
     return None
 
 
