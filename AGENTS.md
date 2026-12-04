@@ -43,7 +43,10 @@ Stack:
      `staging` branch on `origin` again (`git push origin --delete staging`), fast-forward `staging` to `main`,
      then in the production folder run `git pull` and `.venv\Scripts\python -m pip install -r requirements.txt`.
      Re-run `install_shortcut.ps1` if launch or shortcut details changed.
-   - One approval covers one promotion.
+    - One approval covers one promotion.
+    - Commit messages: short human-readable subject, then a body with one brief synopsis line per change
+      (detail lives in the diff, not the subject). Release version is a git tag (`v0.x.y`; patch-bump per
+      promotion, pushed to `origin` like `v0.1.0`/`v0.1.1` before it).
  2. **Runs only while the window is open.** No background services, schedulers, polling loops or auto-start.
     Data is fetched once on startup (setting `refresh_on_startup`) and when the user clicks Refresh
     (`/api/refresh`). **Staging never refreshes on startup** (`env.IS_STAGING` skips it) — restarts during
