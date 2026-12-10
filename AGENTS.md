@@ -440,11 +440,11 @@ schemas, ignores extra keys, skips items outside the task (wrong job/thread id),
   `builtin_model=<served id>` via `config.set_app_settings()` (the external `local_llm_url`/`local_llm_model`
   fields are left alone). `config.active_llm()` resolves URL+model per engine.
 - Selection persists in `kv['local_model']` (`{tier, model_id, installed_at}`). Lifespan autostarts the
-  server when the engine is `local_builtin`, but only if the selected tier fits this machine (RAM >=
-  `min_ram` and VRAM >= `min_vram`, or no GPU; stricter than `recommend()`'s OR) - an unfit tier is skipped
-  with a warning log, because models that spill past VRAM/RAM have hard-crashed GPU drivers before
-  (kernel-power 41, no dump); manual Start in Settings remains the user's call. `on_settings_change()` stops
-  it when the engine moves off it; lifespan shutdown always stops it. A server owned by the other JobScout
+  server when the engine is `local_builtin`, but only if the selected tier passes the same hardware fit
+  check `recommend()` uses (`_fits`: VRAM or RAM floor, both for `gate: "and"` tiers like MAX) - an unfit
+  tier is skipped with a warning log, because models that spill past VRAM/RAM have hard-crashed GPU
+  drivers before (kernel-power 41, no dump); manual Start in Settings remains the user's call.
+  `on_settings_change()` stops it when the engine moves off it; lifespan shutdown always stops it. A server owned by the other JobScout
   window is adopted (`adopted`), but `stop_server()` kills EVERY managed server by image path (`_kill_managed()`:
   Toolhelp32 snapshot, terminate any `llama-server.exe` under the shared RUNTIME dir) - adopted or orphaned, since
   an adopted handle-less child used to survive Stop and hold the RAM hostage (prod and staging share the

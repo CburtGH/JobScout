@@ -2,6 +2,12 @@
 
 Notable changes per release, newest first. Dates are the day the release was cut.
 
+## [v0.1.4] - 2026-12-10
+
+### Changed
+
+- The built-in model **autostart gate now matches the Settings recommender**: a machine with enough VRAM (e.g. an 8 GB card running Heavy) loads its chosen tier at startup again, while a tier the machine genuinely can't run is still skipped — with a warning in the Activity log explaining the RAM/VRAM numbers instead of loading it.
+
 ## [v0.1.3] - 2026-12-10
 
 ### Added
