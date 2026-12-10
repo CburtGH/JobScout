@@ -245,12 +245,17 @@ def hardware() -> dict:
     return hw
 
 
+def _fits(spec: dict, hw: dict) -> bool:
+    """Can this machine run the tier? VRAM OR RAM floor (tiers with gate="and", like MAX, need both).
+    Shared by the Settings recommender and the startup autostart gate so they never disagree."""
+    return (hw["vram_gb"] >= spec["min_vram"] or hw["ram_gb"] >= spec["min_ram"]) if spec.get("gate") != "and" \
+        else (hw["vram_gb"] >= spec["min_vram"] and hw["ram_gb"] >= spec["min_ram"])
+
+
 def recommend(hw: dict | None = None) -> str:
     hw = hw or hardware()
     for tier, spec in reversed(list(TIERS.items())):
-        enough = (hw["vram_gb"] >= spec["min_vram"] or hw["ram_gb"] >= spec["min_ram"]) if spec.get("gate") != "and" \
-            else (hw["vram_gb"] >= spec["min_vram"] and hw["ram_gb"] >= spec["min_ram"])
-        if enough and hw["free_gb"] >= round(spec["size"] / 2**30) + 2:
+        if _fits(spec, hw) and hw["free_gb"] >= round(spec["size"] / 2**30) + 2:
             return tier
     return "light"
 
@@ -467,19 +472,17 @@ def uninstall(tid: str) -> str | None:
 
 def autostart_if_selected() -> None:
     """App start: if the engine is the built-in model, serve the tier that was chosen last.
-    Unattended load, so stricter than recommend(): the tier must fit this machine's RAM and its VRAM
-    requirement (or the machine has no GPU). A model that spills past VRAM/RAM has hard-crashed the GPU
-    driver before (kernel-power 41, no dump), so an unfit tier is skipped with a logged reason; starting
-    it manually in Settings stays the user's call."""
+    Unattended load, so it uses the same hardware fit check as the Settings recommender (`_fits`):
+    a tier this machine can't run is skipped with a logged reason instead - models that spill past
+    VRAM/RAM have hard-crashed the GPU driver before (kernel-power 41, no dump). Starting a tier
+    manually in Settings stays the user's call either way."""
     from . import config
     s = config.get_app_settings()
     if s.get("ai_engine") == "local_builtin":
         tid = _kv().get("tier")
         if tid and tid in TIERS:
             spec, hw = TIERS[tid], hardware()
-            fits = hw["ram_gb"] >= spec["min_ram"] and (
-                hw["vram_gb"] >= spec["min_vram"] or (not hw["gpus"] and spec.get("gate") != "and"))
-            if fits:
+            if _fits(spec, hw):
                 start_server(tid, apply_engine=True)  # also refreshes the served model id in Settings
             else:
                 db.log(f"Built-in model: not autostarting {spec['label']} - this machine has {hw['ram_gb']} GB RAM "
