@@ -2,6 +2,23 @@
 
 Notable changes per release, newest first. Dates are the day the release was cut.
 
+## [v0.1.3] - 2026-12-10
+
+### Added
+
+- Jobs: **"Clean up old jobs"** — a dialog that archives postings you won't act on anymore: score below a minimum you set (default 50), or older than an age limit (default 30 days; applied jobs only go by age, with their own 45-day limit). Saved, interview and offer jobs are never touched. Jobs close to a limit are judged one by one by the AI Agent, which can keep a job you'd still want; with Claude Code or no engine the pass is rules-only and leaves borderline jobs alone. Preview shows what would go before you commit, a progress bar with Stop runs the pass, and archived jobs keep everything (scores, letters, emails) until the 5-day purge.
+- Jobs: **Restore button** on archived jobs — puts a job back in your normal list; the 60-day rule may archive it again if it's still old.
+
+### Changed
+
+- The built-in local model **no longer autostarts on a machine that can't run it**: a tier below the machine's RAM/VRAM minimums is skipped with a warning in the Activity log instead of loading. Starting it manually in Settings still works.
+- "+ Add a job" moved to its own row at the top of the Jobs pane.
+- Removed the "Search in your browser" links (Indeed / ZipRecruiter / LinkedIn) from the Jobs toolbar.
+
+### Fixed
+
+- Built-in models that spill past VRAM/RAM could hard-crash the GPU driver (sudden reboot, no crash dump); the autostart hardware gate makes unattended loads of unfit tiers impossible.
+
 ## [v0.1.2] - 2026-12-03
 
 ### Added

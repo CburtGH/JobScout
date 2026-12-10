@@ -72,6 +72,11 @@ class EmailDraft(_Strict):
     body: str
 
 
+class ArchiveVerdict(_Strict):
+    keep: bool
+    reason: str
+
+
 # ---- core call -----------------------------------------------------------
 
 def _client() -> anthropic.Anthropic:
@@ -339,6 +344,30 @@ def score_job(job: dict, resume_md: str, prefs: dict, context: str | None = None
         MatchResult,
         system,
         f"<preferences>{pref_text}</preferences>\n\n{_job_block(job)}",
+        effort="low",
+    )
+
+
+ARCHIVE_REVIEW_SYSTEM = (
+    "A job-search app is tidying up: it wants to archive postings the candidate will not act on anymore. "
+    "Judge ONE borderline posting the rules were unsure about. Keep it only with a concrete reason to believe "
+    "the candidate might still act on it soon: a genuinely strong fit, a role matching their target titles, or "
+    "signs of interest. Age is only a problem when the role is surely still open AND nobody would plausibly "
+    "hire for it later; typical hiring cycles are a few weeks. A posting that just misses the score cutoff but "
+    "matches their goals should be kept. Default to archiving when the fit is weak, it is stale with no "
+    "progress, or you are unsure. reason: one short sentence for the activity log."
+)
+
+
+def review_archive(job: dict, why: str, prefs: dict) -> ArchiveVerdict:
+    """One borderline cleanup job -> keep or archive. The job's stored AI summary stands in for the resume
+    (it was produced against the master resume), so no resume block is sent."""
+    pref_text = json.dumps({k: prefs.get(k) for k in ("target_titles", "remote_only", "keywords_boost", "min_salary", "employment_types")})
+    return _call(
+        ArchiveVerdict,
+        [ARCHIVE_REVIEW_SYSTEM],
+        f"<preferences>{pref_text}</preferences>\n\n{_job_block(job)}\n\n<why_flagged>{why}</why_flagged>",
+        cache_last_system=False,
         effort="low",
     )
 

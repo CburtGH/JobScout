@@ -32,6 +32,9 @@
     <div class="jobs-layout">
       <section class="job-list-pane">
         <div class="toolbar">
+          <button id="add-job">+ Add a job</button>
+        </div>
+        <div class="toolbar">
           <select id="f-status">
             <option value="active">Active</option>
             <option value="new">New</option>
@@ -61,15 +64,12 @@
           <label class="check small" title="Jobs 60+ days old that were never marked applied; deleted for good 5 days after archiving"><input type="checkbox" id="f-archived"> Archived <span id="archived-count" class="muted"></span></label>
         </div>
         <div class="toolbar">
-          <button id="add-job">+ Add a job</button>
           <button id="score-batch" class="primary hidden" title="Scores every new job the AI hasn't scored yet (Claude Code: one capped session)">✨ Score new jobs with the AI Agent</button>
           <button id="rescore-all" class="hidden" title="Re-scores visible jobs with the current AI engine; with a minimum, only those currently at or above that score">♻️ Re-score all</button>
           <input id="rescore-min" class="range-num hidden" type="number" min="0" max="100" placeholder="score over" title="Only re-score jobs currently scoring at or above this number; empty = all scored jobs" aria-label="Only re-score jobs with this score or above">
           <span id="rescore-run" class="hidden" title="Re-score pass in progress"><span id="rescore-bar"><i id="rescore-fill"></i></span><em id="rescore-text">Re-scoring…</em><button id="rescore-stop" class="hidden" title="Finish the job being scored, then stop">■ Stop</button></span>
-          <span class="muted small">Search in your browser:</span>
-          <a class="link-btn" data-site="indeed" href="https://www.indeed.com/" target="_blank" rel="noopener noreferrer">Indeed ↗</a>
-          <a class="link-btn" data-site="ziprecruiter" href="https://www.ziprecruiter.com/" target="_blank" rel="noopener noreferrer">ZipRecruiter ↗</a>
-          <a class="link-btn" data-site="linkedin" href="https://www.linkedin.com/jobs/" target="_blank" rel="noopener noreferrer">LinkedIn ↗</a>
+          <button id="cleanup-jobs" class="hidden" title="Archive jobs you won't act on anymore: too low a score or too old. Saved, interview and offer jobs are never touched; borderline cases are judged by the AI Agent">🧹 Clean up old jobs</button>
+          <span id="cleanup-run" class="hidden" title="Cleanup pass in progress"><span id="cleanup-bar"><i id="cleanup-fill"></i></span><em id="cleanup-text">Cleaning up…</em><button id="cleanup-stop" class="hidden" title="Finish the job being handled, then stop">■ Stop</button></span>
         </div>
         <div id="counts" class="counts small muted"></div>
         <ul id="job-list" class="job-list"></ul>
@@ -381,6 +381,27 @@
   </section>
 
   <!-- ADD JOB DIALOG -->
+  <!-- AI CLEANUP DIALOG (toolbar "Clean up old jobs"): rules pick what to archive, the AI Agent judges borderline cases -->
+  <dialog id="cleanup-dialog">
+    <form method="dialog">
+      <h3>Clean up old jobs</h3>
+      <p class="small muted">Archives jobs you probably won't act on anymore: score below the minimum <b>or</b> older than the age limit. <b>Saved, interview and offer jobs are never touched</b>, and jobs you already applied to only go by age (with their own longer limit). Archived jobs move to the “Archived” view keeping everything — scores, letters, emails — and, like the 60-day rule, are deleted for good 5 days later; you can restore them from there until then. Jobs close to a limit are judged one by one by the AI Agent, which can keep a job you'd still want.</p>
+      <label>Archive below this score <span class="hint">jobs scoring under this go away. 50 is a good default: the AI Agent treats 70+ as worth applying.</span>
+        <span class="range-ctl"><input id="c-score" type="range" min="0" max="100" value="50" step="5" aria-label="Cleanup score cutoff"><input id="c-score-num" class="range-num" type="number" min="0" max="100" value="50" aria-label="Cleanup score cutoff"></span></label>
+      <label>Max age, jobs you never applied to (days) <span class="hint">new, low-match and rejected postings older than this go away. Around a month matches typical hiring cycles.</span>
+        <span class="range-ctl"><input id="c-age" type="range" min="7" max="120" value="30" aria-label="Cleanup age limit"><input id="c-age-num" class="range-num" type="number" min="7" max="365" value="30" aria-label="Cleanup age limit"></span></label>
+      <label>Max age, applied jobs (days) <span class="hint">applications take weeks to hear back about — average time-to-fill is about 44 days.</span>
+        <span class="range-ctl"><input id="c-applied" type="range" min="7" max="180" value="45" step="5" aria-label="Cleanup limit for applied jobs"><input id="c-applied-num" class="range-num" type="number" min="7" max="730" value="45" aria-label="Cleanup limit for applied jobs"></span></label>
+      <div id="cleanup-preview" class="small muted"></div>
+      <div class="toolbar">
+        <button id="cleanup-preview-btn" type="button">Preview</button>
+        <span class="spacer"></span>
+        <button value="cancel" type="submit" formnovalidate>Cancel</button>
+        <button id="cleanup-go" class="primary" type="button">Archive them</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="add-dialog">
     <form method="dialog" id="add-form">
       <h3>Add a job</h3>

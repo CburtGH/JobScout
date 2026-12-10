@@ -466,13 +466,25 @@ def uninstall(tid: str) -> str | None:
 
 
 def autostart_if_selected() -> None:
-    """App start: if the engine is the built-in model, serve the tier that was chosen last."""
+    """App start: if the engine is the built-in model, serve the tier that was chosen last.
+    Unattended load, so stricter than recommend(): the tier must fit this machine's RAM and its VRAM
+    requirement (or the machine has no GPU). A model that spills past VRAM/RAM has hard-crashed the GPU
+    driver before (kernel-power 41, no dump), so an unfit tier is skipped with a logged reason; starting
+    it manually in Settings stays the user's call."""
     from . import config
     s = config.get_app_settings()
     if s.get("ai_engine") == "local_builtin":
         tid = _kv().get("tier")
-        if tid:
-            start_server(tid, apply_engine=True)  # also refreshes the served model id in Settings
+        if tid and tid in TIERS:
+            spec, hw = TIERS[tid], hardware()
+            fits = hw["ram_gb"] >= spec["min_ram"] and (
+                hw["vram_gb"] >= spec["min_vram"] or (not hw["gpus"] and spec.get("gate") != "and"))
+            if fits:
+                start_server(tid, apply_engine=True)  # also refreshes the served model id in Settings
+            else:
+                db.log(f"Built-in model: not autostarting {spec['label']} - this machine has {hw['ram_gb']} GB RAM "
+                       f"/ {hw['vram_gb']} GB VRAM, the tier wants {spec['min_ram']} GB RAM / {spec['min_vram']} GB VRAM. "
+                       f"Start it from Settings > Built-in local model if you accept the risk.", "warn")
 
 
 def on_settings_change(saved: dict) -> None:
