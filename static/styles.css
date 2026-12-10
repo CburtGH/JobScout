@@ -87,6 +87,15 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
 #rescore-run.stopping #rescore-bar { border-color: var(--ok); }
 #rescore-run.stopping #rescore-fill { background: var(--ok); }
 #rescore-run.stopping #rescore-text { color: var(--ok); }
+#cleanup-run { display: inline-flex; align-items: center; gap: 10px; padding: 6px 14px; border-radius: 999px; background: var(--accent-soft); border: 1px solid var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+#cleanup-text { font-style: normal; font-weight: 600; font-size: 13px; color: var(--accent); }
+#cleanup-bar { width: 160px; height: 8px; border-radius: 4px; background: var(--panel); border: 1px solid var(--accent); overflow: hidden; }
+#cleanup-fill { display: block; height: 100%; width: 0; background: var(--accent); transition: width .5s; }
+#cleanup-run.stopping { border-color: var(--ok); box-shadow: 0 0 0 3px #f6ead3; }
+#cleanup-run.stopping #cleanup-bar { border-color: var(--ok); }
+#cleanup-run.stopping #cleanup-fill { background: var(--ok); }
+#cleanup-run.stopping #cleanup-text { color: var(--ok); }
+#cleanup-preview:empty { display: none; }
 
 /* jobs */
 #tab-jobs { overflow: hidden; }

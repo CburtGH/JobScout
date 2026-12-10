@@ -337,7 +337,11 @@ def list_jobs(status: str = "active", q: str = "", sort: str = "best", limit: in
             "counts": counts, "unscored": unscored, "hidden_count": hidden_count, "archived_count": archived_count,
             "rescore": {"running": monitor._rescore["running"], "done": monitor._rescore["done"],
                         "total": monitor._rescore["total"],
-                        "stopping": monitor._rescore["cancel"].is_set() and monitor._rescore["running"]}}
+                        "stopping": monitor._rescore["cancel"].is_set() and monitor._rescore["running"]},
+            "cleanup": {"running": monitor._cleanup["running"], "done": monitor._cleanup["done"],
+                        "total": monitor._cleanup["total"], "archived": monitor._cleanup["archived"],
+                        "kept": monitor._cleanup["kept"], "skipped": monitor._cleanup["skipped"],
+                        "stopping": monitor._cleanup["cancel"].is_set() and monitor._cleanup["running"]}}
 
 
 def _get_job(jid: int) -> dict:
@@ -389,6 +393,20 @@ def delete_job(jid: int):
         c.execute("DELETE FROM jobs WHERE id=?", (jid,))
     db.log(f"Removed job: {job['title']} at {job.get('company') or '?'} (won't be fetched again)")
     return {"ok": True}
+
+
+@app.post("/api/jobs/{jid}/unarchive")
+def unarchive_job(jid: int):
+    """Restore an archived job to the normal list (Restore button in the Archived view): clears archived_at,
+    scores, letters and emails intact. The 60-day rule or a cleanup pass may archive it again if it still
+    matches; after the 5-day purge there is nothing to restore (404)."""
+    job = _get_job(jid)
+    if not job["archived_at"]:
+        return job
+    with db.conn() as c:
+        c.execute("UPDATE jobs SET archived_at=NULL WHERE id=?", (jid,))
+    db.log(f"Restored archived job: {job['title']} at {job.get('company') or '?'}")
+    return _get_job(jid)
 
 
 def _master_or_400() -> dict:
@@ -632,6 +650,62 @@ def rescore_all(body: dict | None = None):
 def rescore_all_stop():
     """Stop the running re-score pass after the job being scored right now."""
     if err := monitor.stop_rescore():
+        raise HTTPException(409, err)
+    return {"stopping": True}
+
+
+def _cleanup_body(body: dict | None) -> tuple[int, int, int]:
+    """Parse/validate the Clean-up dialog's three settings (shared by preview and run)."""
+    b = body or {}
+    try:
+        min_score = int(b.get("min_score", 50))
+        stale_days = int(b.get("stale_days", 30))
+        applied_stale_days = int(b.get("applied_stale_days", 45))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "min_score, stale_days and applied_stale_days must be numbers.")
+    if not 0 <= min_score <= 100:
+        raise HTTPException(400, "min_score must be between 0 and 100.")
+    if not 7 <= stale_days <= 365 or not 7 <= applied_stale_days <= 730:
+        raise HTTPException(400, "Age limits must be between 7 and 365 days (applied jobs up to 730).")
+    return min_score, stale_days, applied_stale_days
+
+
+# With Claude Code (never unattended) or no usable engine, cleanup runs rules-only and borderline jobs
+# (monitor.CLEANUP_SCORE_BAND / CLEANUP_AGE_BAND_DAYS) are left untouched instead of archived.
+def _cleanup_ai_review() -> bool:
+    return not config.use_claude_code() and config.can_auto_ai()
+
+
+@app.post("/api/jobs/cleanup-preview")
+def cleanup_preview(body: dict | None = None):
+    """Dry run for the "Clean up old jobs" dialog: {archive, review, skipped, total, ai_review, sample};
+    changes nothing (sample = up to 8 flagged jobs with title/company/status/why)."""
+    min_score, stale_days, applied_stale_days = _cleanup_body(body)
+    ai_review = _cleanup_ai_review()
+    certain, borderline = monitor.cleanup_candidates(min_score, stale_days, applied_stale_days)
+    sample = [{"title": r["title"], "company": r["company"], "status": r["status"],
+               "score": r["score"], "why": r["why"]} for r in (certain + borderline)[:8]]
+    return {"archive": len(certain), "review": len(borderline) if ai_review else 0,
+            "skipped": 0 if ai_review else len(borderline),
+            "total": len(certain) + len(borderline), "ai_review": ai_review, "sample": sample}
+
+
+@app.post("/api/jobs/cleanup")
+def cleanup_run(body: dict | None = None):
+    """Archive the jobs the rules flag (score below min_score OR older than the age limit, statuses per
+    monitor.CLEANUP_*; the archive is the same soft-delete as the 60-day rule). Borderline jobs are judged one
+    by one by the AI engine. monitor._cleanup tracks live progress; GET /api/jobs returns
+    cleanup: {running, done, total, archived, kept, skipped, stopping} for the toolbar status bar."""
+    min_score, stale_days, applied_stale_days = _cleanup_body(body)
+    if err := monitor.start_cleanup(min_score, stale_days, applied_stale_days, _cleanup_ai_review()):
+        raise HTTPException(409, err)
+    return {"started": True, "ai_review": _cleanup_ai_review()}
+
+
+@app.post("/api/jobs/cleanup/stop")
+def cleanup_run_stop():
+    """Stop the running cleanup pass after the job being handled right now."""
+    if err := monitor.stop_cleanup():
         raise HTTPException(409, err)
     return {"stopping": True}
 

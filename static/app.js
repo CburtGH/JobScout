@@ -123,7 +123,6 @@ async function loadSettings() {
   S.settings = await api("/api/settings");
   S.claudeCode = await api("/api/claude-code/status").catch(() => ({ installed: false, enabled: false }));
   S.localLlm = await api("/api/local-llm/status").catch(() => ({ reachable: false, error: "status check failed" }));
-  updateSiteLinks();
   renderPrefs(); renderAppSettings(); renderLocalLlm(); renderSecrets(); renderBanner();
   await loadLocalModel();
   $("#debug-dock").classList.toggle("hidden", S.settings.app.debug_panel === false);
@@ -428,21 +427,6 @@ function goToTarget(go) {
   if (tab === "settings" && sub) selectSettingsSubtab(sub);
 }
 
-// ---------- job sites (open in your normal browser) ----------
-function siteUrl(site) {
-  const p = S.settings?.preferences || {};
-  const q = encodeURIComponent((p.target_titles || ["software engineer"])[0]);
-  const loc = encodeURIComponent(p.remote_only ? "Remote" : (p.locations || [""])[0]);
-  const days = p.posted_within_days || 7;
-  return {
-    indeed: `https://www.indeed.com/jobs?q=${q}&l=${loc}&fromage=${days}`,
-    ziprecruiter: `https://www.ziprecruiter.com/jobs-search?search=${q}&location=${loc}&days=${days}`,
-    linkedin: `https://www.linkedin.com/jobs/search/?keywords=${q}${p.remote_only ? "&f_WT=2" : "&location=" + loc}`,
-  }[site];
-}
-// Plain links (target=_blank) open in the default browser; point them at searches for your first target title.
-function updateSiteLinks() { $$("a[data-site]").forEach((a) => { a.href = siteUrl(a.dataset.site); }); }
-
 // ---------- jobs ----------
 async function loadJobs() {
   const archived = $("#f-archived").checked;
@@ -475,6 +459,18 @@ async function loadJobs() {
     if (rs.total) $("#rescore-fill").style.width = `${Math.round(100 * rs.done / rs.total)}%`;
     if (!S.rescorePoll) S.rescorePoll = setInterval(pollRescore, 5000);
   }
+  const cu = data.cleanup || { running: false, done: 0, total: 0, stopping: false, archived: 0, kept: 0, skipped: 0 };
+  S.cleanup = cu;
+  $("#cleanup-jobs").classList.toggle("hidden", cu.running || archived || !S.jobs.length);
+  $("#cleanup-run").classList.toggle("hidden", !cu.running);
+  $("#cleanup-run").classList.toggle("stopping", !!cu.stopping);
+  $("#cleanup-stop").classList.toggle("hidden", !cu.running || !data.cleanup);
+  if (cu.running) {
+    $("#cleanup-text").textContent = cu.total ? `Cleaning up ${cu.done}/${cu.total}${cu.stopping ? " · stopping…" : "…"}`
+      : (cu.stopping ? "Stopping…" : "Cleaning up…");
+    if (cu.total) $("#cleanup-fill").style.width = `${Math.round(100 * cu.done / cu.total)}%`;
+    if (!S.cleanupPoll) S.cleanupPoll = setInterval(pollCleanup, 5000);
+  }
   const c = data.counts;
   const order = ["new", "saved", "applying", "applied", "interview", "offer", "low_match", "rejected", "dismissed"];
   $("#counts").textContent = order.filter((k) => c[k]).map((k) => `${k.replace("_", " ")}: ${c[k]}`).join(" · ") || "No jobs yet. Click “Check for jobs now”.";
@@ -489,12 +485,16 @@ function renderJobList() {
       <div class="score">${scorePill(j)}</div>
       <div class="meta">${esc(j.company || "Unknown company")} · ${esc(j.publisher || j.source)}${j.is_remote ? " · Remote" : ""}${salary(j) ? " · " + esc(salary(j)) : ""}</div>
       <div class="meta">${j.status !== "new" ? `<span class="badge gray"><span aria-hidden="true">${STATUS_EMOJI[j.status] || ""}</span>${esc(j.status)}</span> ` : ""}${j.scored_by ? `<span class="badge gray" title="Scored by ${esc(j.scored_by)}">${esc(String(j.scored_by).replace("Built-in ", ""))}</span> ` : ""}${isHidden(j) ? '<span class="badge gray">hidden</span> ' : ""}${j.archived_at ? `<span class="badge gray">gone in ${archivedDaysLeft(j)}d</span> ` : ""}${j.posted_at ? "posted " + esc(fmtDate(j.posted_at)) + " · " : ""}found ${esc(ago(j.found_at))}${j.has_tailored ? " · resume ✓" : ""}${j.has_cover ? " · letter ✓" : ""}</div>
-      ${j.archived_at ? "" : j.status === "dismissed" ? "" : j.is_hidden ? `<button class="row-hide" data-unhide="${j.id}" title="Show this job in the list again">Unhide</button>`
+      ${j.archived_at ? `<button class="row-hide" data-restore="${j.id}" title="Put this job back in your normal list (the 60-day rule may archive it again)">Restore</button>`
+        : j.status === "dismissed" ? "" : j.is_hidden ? `<button class="row-hide" data-unhide="${j.id}" title="Show this job in the list again">Unhide</button>`
         : `<button class="row-hide" data-hide="${j.id}" title="Hide from the list (Show hidden brings it back)">Hide</button>`}
     </li>`).join("");
   keyActivate($$("#job-list li"), (li) => openJob(+li.dataset.id));
   $$("#job-list [data-hide], #job-list [data-unhide]").forEach((b) => b.addEventListener("click", (e) => {
     e.stopPropagation(); setHidden(+(b.dataset.hide || b.dataset.unhide), !!b.dataset.hide);
+  }));
+  $$("#job-list [data-restore]").forEach((b) => b.addEventListener("click", (e) => {
+    e.stopPropagation(); restoreJob(+b.dataset.restore);
   }));
 }
 // Days until an archived job is deleted for good (the server purges 5 days after archiving it).
@@ -507,6 +507,13 @@ async function setHidden(id, hidden) {
   if (S.currentJob?.id === id) S.currentJob = await api(`/api/jobs/${id}`);
   await loadJobs(); if (S.currentJob?.id === id) renderJob();
   toast(hidden ? "Hidden. Tick “Show hidden” to see it again." : "Back in your list");
+}
+// Restore: bring an archived job back from the Archived view before the 5-day purge deletes it.
+async function restoreJob(id) {
+  await api(`/api/jobs/${id}/unarchive`, { method: "POST", body: {} });
+  if (S.currentJob?.id === id) S.currentJob = await api(`/api/jobs/${id}`);
+  await loadJobs(); if (S.currentJob?.id === id) renderJob();
+  toast("Back in your list");
 }
 let qTimer; $("#f-q").addEventListener("input", () => { clearTimeout(qTimer); qTimer = setTimeout(loadJobs, 300); });
 
@@ -759,6 +766,55 @@ async function pollRescore() {
 $("#rescore-stop").addEventListener("click", (e) => busy(e.target, "Stopping…", async () => {
   await api("/api/ai/rescore/stop", { method: "POST", body: {} });
   toast("Will stop after the job being scored right now");
+}));
+
+// ---------- AI cleanup: rules flag low-score/stale jobs, the AI Agent judges borderline ones ----------
+function cleanupParams() {
+  const num = (sel, fallback) => {
+    const el = $(sel);
+    return el.value === "" ? fallback : Math.max(+el.min || 0, Math.min(+el.max || 1000, Math.round(+el.value)));
+  };
+  return { min_score: num("#c-score-num", 50), stale_days: num("#c-age-num", 30), applied_stale_days: num("#c-applied-num", 45) };
+}
+[["#c-score", "#c-score-num"], ["#c-age", "#c-age-num"], ["#c-applied", "#c-applied-num"]].forEach(([slSel, nbSel]) => {
+  const sl = $(slSel), nb = $(nbSel);
+  sl.addEventListener("input", () => { nb.value = sl.value; });
+  nb.addEventListener("input", () => { if (nb.value !== "") sl.value = Math.max(+sl.min, Math.min(+sl.max, +nb.value)); });
+});
+$("#cleanup-jobs").addEventListener("click", () => {
+  $("#cleanup-preview").innerHTML = "";
+  $("#cleanup-dialog").showModal();
+});
+$("#cleanup-preview-btn").addEventListener("click", (e) => busy(e.target, "Checking…", async () => {
+  const p = await api("/api/jobs/cleanup-preview", { method: "POST", body: cleanupParams() });
+  let msg = p.total === 0 ? "Nothing matches these rules — your list stays as it is."
+    : `${p.total} job${p.total === 1 ? "" : "s"} would be archived: ${p.archive} clearly, ${p.review} after the AI Agent has a look.`
+      + (p.ai_review ? "" : " Borderline jobs are left alone: the current engine can't review them.");
+  if (p.sample.length) msg += `<br>${p.sample.map((s) => `• ${esc(s.title)} at ${esc(s.company || "?")} · ${esc(s.status)} · ${esc(s.why)}`).join("<br>")}`;
+  $("#cleanup-preview").innerHTML = msg;
+}));
+$("#cleanup-go").addEventListener("click", (e) => busy(e.target, "Starting…", async () => {
+  const p = await api("/api/jobs/cleanup-preview", { method: "POST", body: cleanupParams() });
+  if (!p.total) { toast("Nothing to archive with these rules"); return; }
+  const r = await api("/api/jobs/cleanup", { method: "POST", body: cleanupParams() });
+  $("#cleanup-dialog").close();
+  toast(r.ai_review ? `Cleaning up ${p.total} job(s) — the AI Agent is judging ${p.review} borderline one(s)`
+    : `Cleaning up ${p.archive} job(s) by the rules — no AI engine to judge borderline cases`);
+  clearInterval(S.cleanupPoll);
+  S.cleanupPoll = setInterval(pollCleanup, 5000);
+}));
+async function pollCleanup() {
+  await loadJobs();
+  if (S.cleanup && !S.cleanup.running) {
+    clearInterval(S.cleanupPoll); S.cleanupPoll = null;
+    toast(`Cleanup finished: ${S.cleanup.archived} archived`
+      + (S.cleanup.kept ? `, ${S.cleanup.kept} kept by the AI` : "")
+      + (S.cleanup.skipped ? `, ${S.cleanup.skipped} borderline left alone` : ""));
+  }
+}
+$("#cleanup-stop").addEventListener("click", (e) => busy(e.target, "Stopping…", async () => {
+  await api("/api/jobs/cleanup/stop", { method: "POST", body: {} });
+  toast("Will stop after the job being handled right now");
 }));
 
 // refresh: one job check + one Gmail sync. Nothing runs on a timer.

@@ -13,6 +13,9 @@ _run_lock = threading.Lock()
 state = {"running": False, "last_run": None, "last_result": None}
 # Live progress of the "Re-score all" pass (status bar + Stop button in the Jobs toolbar).
 _rescore = {"running": False, "done": 0, "total": 0, "cancel": threading.Event()}
+# Live progress of the "Clean up old jobs" pass (same toolbar pattern, plus archived/kept/skipped counts).
+_cleanup = {"running": False, "done": 0, "total": 0, "archived": 0, "kept": 0, "skipped": 0,
+            "cancel": threading.Event()}
 
 
 def _insert(job: dict) -> int | None:
@@ -217,6 +220,146 @@ def stop_rescore() -> str | None:
     if not _rescore["running"]:
         return "No re-score pass is running."
     _rescore["cancel"].set()
+    return None
+
+
+# "Clean up old jobs": rules flag jobs the candidate will not act on anymore (low score OR stale), the AI
+# judges the borderline ones one by one. Same soft-delete as the 60-day rule: archived_at set -> Archived view,
+# purged 5 days later by archive_stale. Claude Code never runs the AI phase (AGENTS.md: no unattended calls),
+# so there the borderline jobs are simply left alone.
+CLEANUP_SCORE_BAND = 10  # borderline: within this many points of the score cutoff (or never AI-scored)
+CLEANUP_AGE_BAND_DAYS = 7  # borderline: at most this many days past the age limit
+CLEANUP_KEEP = ("saved", "interview", "offer")  # cleanup never touches these (hidden/dismissed excluded too)
+CLEANUP_APPLIED = ("applying", "applied")  # real progress already: age rule only, with its own longer limit
+
+
+def cleanup_candidates(min_score: int, stale_days: int, applied_stale_days: int) -> tuple[list[dict], list[dict]]:
+    """Visible un-archived jobs the rules flag: shown score (COALESCE(ai_score, keyword_score)) below
+    min_score OR older than the age limit (applied statuses: age only). Returns (certain, borderline) with a
+    human-readable `why` per job; borderline sits CLEANUP_SCORE_BAND points / CLEANUP_AGE_BAND_DAYS days of
+    the limit (or has no AI score yet) and needs a judgment call instead of an automatic archive."""
+    hidden = hidden_sql()
+    shown = "COALESCE(ai_score, keyword_score)"
+    sql = (f"SELECT id, title, company, status, ai_score, {shown} AS score, found_at FROM jobs "
+           f"WHERE archived_at IS NULL AND NOT {hidden} AND status NOT IN "
+           f"({', '.join('?' for _ in CLEANUP_KEEP)})")
+    with db.conn() as c:
+        rows = c.execute(sql, CLEANUP_KEEP).fetchall()
+    now = datetime.now(timezone.utc)
+    certain, borderline = [], []
+    for r in rows:
+        try:
+            found = datetime.fromisoformat(r["found_at"])
+        except (TypeError, ValueError):
+            continue
+        if found.tzinfo is None:
+            found = found.replace(tzinfo=timezone.utc)
+        age = (now - found).days
+        applied = r["status"] in CLEANUP_APPLIED
+        limit = applied_stale_days if applied else stale_days
+        sc = r["score"]
+        stale = age >= limit
+        low = not applied and sc is not None and sc < min_score
+        if not (low or stale):
+            continue
+        why = []
+        if low:
+            why.append(f"score {sc} is below your minimum of {min_score}")
+        if stale:
+            why.append(f"{r['status'] + ' ' if applied else 'found '}{age} days ago, past your {limit}-day limit")
+        near = (low and (r["ai_score"] is None or min_score - sc <= CLEANUP_SCORE_BAND)) or \
+               (stale and age - limit <= CLEANUP_AGE_BAND_DAYS)
+        (borderline if near else certain).append(dict(r, why="; ".join(why)))
+    return certain, borderline
+
+
+def cleanup_jobs(min_score: int, stale_days: int, applied_stale_days: int, ai_review: bool) -> list[str]:
+    """Archive the certain jobs, then let the AI keep or archive the borderline ones one by one (when
+    ai_review; without an AI engine they are counted as skipped and left untouched). Respects
+    _cleanup['cancel']; the AI phase stops after 3 consecutive AI errors (cleanup is re-runnable, so an
+    unreadable job stays in the list). Returns errors."""
+    certain, borderline = cleanup_candidates(min_score, stale_days, applied_stale_days)
+    _cleanup.update(total=len(certain) + (len(borderline) if ai_review else 0), done=0, archived=0,
+                    kept=0, skipped=0 if ai_review else len(borderline))
+    errors: list[str] = []
+
+    def archive(jid: int):
+        with db.conn() as c:
+            c.execute("UPDATE jobs SET archived_at=? WHERE id=? AND archived_at IS NULL", (db.now_iso(), jid))
+
+    for r in certain:
+        if _cleanup["cancel"].is_set():
+            db.log(f"Cleanup stopped by user after {_cleanup['archived']} job(s)")
+            break
+        archive(r["id"])
+        _cleanup["archived"] += 1
+        _cleanup["done"] += 1
+    if not ai_review:
+        return errors
+    prefs = config.get_preferences()
+    fails = 0
+    for r in borderline:
+        if _cleanup["cancel"].is_set():
+            db.log(f"Cleanup stopped by user after {_cleanup['archived']} job(s)")
+            break
+        with db.conn() as c:
+            row = c.execute("SELECT * FROM jobs WHERE id=?", (r["id"],)).fetchone()
+        if not row or row["archived_at"]:
+            continue
+        try:
+            verdict = ai.review_archive(db.row_to_job(row), r["why"], prefs)
+            fails = 0
+        except ai.AIError as e:
+            errors.append(f"AI: {e}")
+            _cleanup["skipped"] += 1
+            _cleanup["done"] += 1
+            fails += 1
+            db.log(f"Cleanup review of “{r['title']}” failed, left it in place: {e}", "warn")
+            if fails >= 3:
+                errors.append("AI review stopped after 3 errors; remaining borderline jobs left untouched")
+                db.log("Cleanup AI review stopped after 3 errors; remaining borderline jobs left untouched", "warn")
+                break
+            continue
+        if verdict.keep:
+            _cleanup["kept"] += 1
+            db.log(f"Cleanup: kept “{r['title']}” at {r['company'] or '?'} — {verdict.reason}")
+        else:
+            archive(r["id"])
+            _cleanup["archived"] += 1
+        _cleanup["done"] += 1
+    return errors
+
+
+def start_cleanup(min_score: int, stale_days: int, applied_stale_days: int, ai_review: bool) -> str | None:
+    """Kick off an AI cleanup pass off the request thread (the "Clean up old jobs" dialog).
+    Returns an error string when a run already holds the pipeline; None once it's started."""
+    if not _run_lock.acquire(blocking=False):
+        return "A refresh or scoring pass is already in progress."
+    _cleanup.update(running=True, done=0, total=0, archived=0, kept=0, skipped=0)
+    _cleanup["cancel"].clear()
+    def _go():
+        state["running"] = True
+        try:
+            errors = cleanup_jobs(min_score, stale_days, applied_stale_days, ai_review)
+            note = f", {kept} kept by the AI" if (kept := _cleanup["kept"]) else ""
+            note += f", {skipped} borderline left untouched" if (skipped := _cleanup["skipped"]) else ""
+            db.log(f"AI cleanup: {_cleanup['archived']} job(s) archived{note}"
+                   + (f", {len(errors)} error(s)" if errors else ""))
+        except Exception as e:
+            db.log(f"AI cleanup crashed: {e}\n{traceback.format_exc()}", "error")
+        finally:
+            state["running"] = False
+            _cleanup["running"] = False
+            _run_lock.release()
+    threading.Thread(target=_go, daemon=True, name="jobscout-cleanup").start()
+    return None
+
+
+def stop_cleanup() -> str | None:
+    """Ask the running cleanup pass to quit after the job it is handling right now."""
+    if not _cleanup["running"]:
+        return "No cleanup pass is running."
+    _cleanup["cancel"].set()
     return None
 
 

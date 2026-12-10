@@ -137,7 +137,7 @@ the Google token, because the token may be a copy of production's.
 | `app/config.py` | Preferences, app settings (stored in `kv`), secrets (keyring) |
 | `app/sources.py` | Job source fetchers + `make_job()` normalizer + `SOURCES` registry |
 | `app/matcher.py` | Hard filters (`filter_job`) and keyword score (`keyword_score`) |
-| `app/monitor.py` | Pipeline `run_once()`: archive_stale (60-day rule) → fetch → filter → dedupe → keyword score → AI score; `refresh_on_startup()` |
+| `app/monitor.py` | Pipeline `run_once()`: archive_stale (60-day rule) → fetch → filter → dedupe → keyword score → AI score; `refresh_on_startup()`; "Clean up old jobs" pass: `cleanup_candidates()` rules + `cleanup_jobs()` (AI verdicts on borderline jobs), `start_cleanup()`/`stop_cleanup()` with live `monitor._cleanup` progress |
 | `app/ai.py` | All AI calls (Anthropic API + local llama.cpp server) and their output schemas |
 | `app/local_model.py` | Built-in local model tiers: hardware scan + recommender, llama.cpp/GGUF installer, managed `llama-server` on 127.0.0.1:8899 |
 | `app/gmail.py` | Gmail OAuth, sync, thread parsing, triage, send/draft, archive |
@@ -204,6 +204,16 @@ normal list and count but keeps its scores, letters and linked emails, and shows
 "Archived" (the list endpoint's `archived` status view, ordered by `archived_at DESC`, badge counts it down). Five days
 after archiving, the next run deletes it for good and records it in `removed_jobs`, so it never comes back.
 
+**AI cleanup** ("Clean up old jobs" dialog, `monitor.cleanup_candidates()`/`cleanup_jobs()`): the same soft-delete,
+on demand and rules-driven — a job is flagged when its shown score (`COALESCE(ai_score, keyword_score)`) is below
+the dialog's minimum (default 50) OR it's older than the dialog's age limit (default 30 days; `applying/applied`
+jobs age only, limit 45); `saved/interview/offer` and hidden jobs are never touched. Jobs close to a limit
+(within `CLEANUP_SCORE_BAND` points / `CLEANUP_AGE_BAND_DAYS` days, or never AI-scored) are judged one by one by
+the current AI engine (`ai.review_archive()` keep/archive verdict) instead of archived automatically; with Claude
+Code or no engine those borderline jobs are left alone. `POST /api/jobs/cleanup-preview` is the dialog's dry run.
+Archived jobs can be restored (`POST /api/jobs/{jid}/unarchive`) until the 5-day purge — the 60-day rule or a
+cleanup pass may re-archive them afterwards.
+
 Current sources (`SOURCES` keys): `jsearch` (Indeed, ZipRecruiter, LinkedIn, Glassdoor via Google for Jobs;
 key from OpenWeb Ninja, `api.openwebninja.com/jsearch/search-v2` with `x-api-key`; a RapidAPI key also works via
 the old `jsearch.p.rapidapi.com/search`, and the channel that accepted the key is remembered in kv
@@ -257,13 +267,17 @@ All under `/api`. Writes require the `X-JobScout: 1` header.
 | `DELETE /api/resumes/{rid}` | Delete |
 | `POST /api/resumes/{rid}/cleanup` | Claude markdown cleanup (returns text; doesn't save) |
 | `GET /api/resumes/{rid}/docx` | Export DOCX |
-| `GET /api/jobs` | List jobs (status filter incl. `archived`, search, sort, `show_hidden`) + counts, `hidden_count`, `archived_count`, `unscored` |
+| `GET /api/jobs` | List jobs (status filter incl. `archived`, search, sort, `show_hidden`) + counts, `hidden_count`, `archived_count`, `unscored`, live `rescore` and `cleanup` progress dicts for the toolbar |
 | `GET /api/jobs/{jid}` | One job |
 | `PATCH /api/jobs/{jid}` | Edit status, notes, tailored resume, cover letter, `hidden` (true = Hide, false = sticky Unhide), … |
 | `DELETE /api/jobs/{jid}` | Remove: delete the job, unlink its emails, add it to `removed_jobs` so it's never fetched again |
+| `POST /api/jobs/{jid}/unarchive` | Restore an archived job (Restore button in the Archived view): clears `archived_at`, scores/letters/emails intact; the 60-day rule may archive it again |
 | `POST /api/jobs/{jid}/score` | Claude match score (optional body `{context}` = candidate revision notes, used by the light/medium "notes box" second pass) |
 | `POST /api/ai/score-unscored` | Score-now catch-up: every new visible unscored job, off-thread (local uncapped, API capped; 409 if a run holds the pipeline; rejected for Claude Code) |
 | `POST /api/ai/rescore` | Re-score pass ("Re-score all" button + optional "score over" box): visible un-archived jobs with `COALESCE(ai_score, keyword_score) >= min_score` (body `{min_score}`, omitted = all scored jobs; best score first; same cap/pipeline rules as score-unscored; rejected for Claude Code). `monitor._rescore` tracks live progress; `GET /api/jobs` returns `rescore: {running, done, total, stopping}` for the toolbar status bar (replaces the "score over" box while running), and `POST /api/ai/rescore/stop` cancels the pass after the job currently being scored |
+| `POST /api/jobs/cleanup-preview` | Dry run for the "Clean up old jobs" dialog: body `{min_score, stale_days, applied_stale_days}` (defaults 50/30/45; validated 0–100, 7–365, 7–730) → `{archive, review, skipped, total, ai_review, sample}` from `monitor.cleanup_candidates()`; changes nothing |
+| `POST /api/jobs/cleanup` | Cleanup pass ("Clean up old jobs" dialog): rules archive what's clear (shown score below min_score OR older than the age limit; `saved/interview/offer` never touched; `applying/applied` age-only), the AI engine judges borderline jobs one by one (`ai.review_archive()`); rules-only with Claude Code or no engine, borderline left alone. `monitor._cleanup` tracks live progress; `GET /api/jobs` returns `cleanup: {running, done, total, archived, kept, skipped, stopping}` for the toolbar status bar |
+| `POST /api/jobs/cleanup/stop` | Stop the running cleanup pass after the job being handled right now |
 | `POST /api/jobs/{jid}/tailor` | Claude resume tailoring |
 | `POST /api/jobs/{jid}/cover-letter` | Claude cover letter |
 | `GET /api/jobs/{jid}/resume.{ext}` | Tailored (or master) resume download; `ext` = `pdf`, `txt` or `docx` |
@@ -426,10 +440,13 @@ schemas, ignores extra keys, skips items outside the task (wrong job/thread id),
   `builtin_model=<served id>` via `config.set_app_settings()` (the external `local_llm_url`/`local_llm_model`
   fields are left alone). `config.active_llm()` resolves URL+model per engine.
 - Selection persists in `kv['local_model']` (`{tier, model_id, installed_at}`). Lifespan autostarts the
-  server when the engine is `local_builtin`; `on_settings_change()` stops it when the engine moves
-  off it; lifespan shutdown always stops it. A server owned by the other JobScout window is adopted
-  (`adopted`), but `stop_server()` kills EVERY managed server by image path (`_kill_managed()`: Toolhelp32
-  snapshot, terminate any `llama-server.exe` under the shared RUNTIME dir) - adopted or orphaned, since
+  server when the engine is `local_builtin`, but only if the selected tier fits this machine (RAM >=
+  `min_ram` and VRAM >= `min_vram`, or no GPU; stricter than `recommend()`'s OR) - an unfit tier is skipped
+  with a warning log, because models that spill past VRAM/RAM have hard-crashed GPU drivers before
+  (kernel-power 41, no dump); manual Start in Settings remains the user's call. `on_settings_change()` stops
+  it when the engine moves off it; lifespan shutdown always stops it. A server owned by the other JobScout
+  window is adopted (`adopted`), but `stop_server()` kills EVERY managed server by image path (`_kill_managed()`:
+  Toolhelp32 snapshot, terminate any `llama-server.exe` under the shared RUNTIME dir) - adopted or orphaned, since
   an adopted handle-less child used to survive Stop and hold the RAM hostage (prod and staging share the
   port and the model dir anyway, so one managed server at a time is the real contract).
   `start_server()` also pins its child into a Windows Job Object with `KILL_ON_CLOSE`, so even a force-killed
